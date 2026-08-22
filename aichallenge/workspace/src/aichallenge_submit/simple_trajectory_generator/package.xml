@@ -11,7 +11,18 @@
 
   <depend>rclcpp</depend>
   <depend>autoware_auto_planning_msgs</depend>
+  
+  <depend>lanelet2_core</depend>
+  <depend>lanelet2_extension</depend>
 
+
+  <depend>lanelet2_routing</depend>
+  <depend>lanelet2_traffic_rules</depend>
+  
+  <depend>nav_msgs</depend>
+  <depend>autoware_auto_mapping_msgs</depend>
+
+  
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
 

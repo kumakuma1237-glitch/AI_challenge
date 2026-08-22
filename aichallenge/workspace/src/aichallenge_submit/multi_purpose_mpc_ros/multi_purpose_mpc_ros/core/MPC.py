@@ -149,6 +149,9 @@ class MPC:
                 [self.model.temporal_state.x, self.model.temporal_state.y, self.model.temporal_state.psi],
                 N, self.model.length, self.model.width, safety_margin)
         else:
+            # ▼ もし path_constraints が None なら即座に生成するガードを追加
+            if self.model.reference_path.path_constraints is None:
+                self.model.reference_path.update_simple_path_constraints(N, safety_margin)
             ref_wp_id = (self.model.wp_id + 1) % len(self.model.reference_path.path_constraints[0])
             ub = self.model.reference_path.path_constraints[0][ref_wp_id]
             lb = self.model.reference_path.path_constraints[1][ref_wp_id]

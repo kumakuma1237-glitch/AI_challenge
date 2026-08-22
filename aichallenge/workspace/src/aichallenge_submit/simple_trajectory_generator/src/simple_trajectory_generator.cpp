@@ -1,192 +1,180 @@
 // Copyright 2023 Tier IV, Inc. All rights reserved.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
 
 #include <rclcpp/rclcpp.hpp>
 #include <autoware_auto_planning_msgs/msg/trajectory.hpp>
-#include <geometry_msgs/msg/pose.hpp>
-#include <geometry_msgs/msg/quaternion.hpp>
-#include <filesystem>
-#include <fstream>
-#include <string>
-#include <vector>
-#include <sstream>
+#include <nav_msgs/msg/odometry.hpp>
+#include <autoware_auto_mapping_msgs/msg/had_map_bin.hpp>
+#include <deque>
+#include <lanelet2_core/LaneletMap.h>
+#include <lanelet2_extension/utility/message_conversion.hpp>
+#include <lanelet2_routing/RoutingGraph.h>
+#include <lanelet2_traffic_rules/TrafficRulesFactory.h>
 
-using Trajectory = autoware_auto_planning_msgs::msg::Trajectory;
-using TrajectoryPoint = autoware_auto_planning_msgs::msg::TrajectoryPoint;
-
-class CSVToTrajectory : public rclcpp::Node
+class DynamicTrajectoryGenerator : public rclcpp::Node
 {
 public:
-  CSVToTrajectory() : Node("csv_to_trajectory_node")
+  DynamicTrajectoryGenerator() : Node("dynamic_trajectory_generator_node")
   {
     const auto rb_qos = rclcpp::QoS(rclcpp::KeepLast(1)).durability_volatile().best_effort();
-    pub_ = this->create_publisher<Trajectory>("trajectory", rb_qos);
-    set_parameter_callback_handle_ = this->add_on_set_parameters_callback(
-      std::bind(&CSVToTrajectory::on_parameter_event, this, std::placeholders::_1));
+    pub_trajectory_ = this->create_publisher<autoware_auto_planning_msgs::msg::Trajectory>("trajectory", rb_qos);
 
+    sub_kinematic_state_ = this->create_subscription<nav_msgs::msg::Odometry>(
+      "/localization/kinematic_state", rclcpp::QoS(1),
+      std::bind(&DynamicTrajectoryGenerator::onKinematicState, this, std::placeholders::_1));
 
-    declare_parameter("csv_path", "");
-    z_= declare_parameter<float>("z");
-    std::string csv_path = get_parameter("csv_path").as_string();
-    
-    if (csv_path.empty()) {
-      RCLCPP_ERROR(get_logger(), "CSV path is not specified");
-      return;
-    }
-    
-    if (!loadCSVTrajectory(csv_path)) {
-      RCLCPP_ERROR(get_logger(), "Failed to load CSV file: %s", csv_path.c_str());
-      return;
-    }
-    
-    RCLCPP_INFO(get_logger(), "Loaded trajectory from CSV with %zu points", csv_trajectory_.points.size());
+    auto map_qos = rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable();
+    sub_vector_map_ = this->create_subscription<autoware_auto_mapping_msgs::msg::HADMapBin>(
+      "/map/vector_map", map_qos,
+      std::bind(&DynamicTrajectoryGenerator::onVectorMap, this, std::placeholders::_1));
 
-    timer_ = rclcpp::create_timer(
-      this, get_clock(), std::chrono::seconds(1),
-      std::bind(&CSVToTrajectory::publish_trajectory, this));
-
+    RCLCPP_INFO(this->get_logger(), "=== Dynamic Trajectory Generator Initialized ===");
+    // ▼▼▼ ここにテスト用のログを追加します ▼▼▼
+    RCLCPP_INFO(this->get_logger(), "!!! VSCODE EDIT TEST OK !!!");
+  
   }
 
 private:
-  bool loadCSVTrajectory(const std::string & csv_path)
+  void onKinematicState(const nav_msgs::msg::Odometry::SharedPtr msg)
   {
-    std::ifstream file(csv_path);
-    if (!file.is_open()) {
-      return false;
-    }
-    
-    std::string line;
-    std::getline(file, line);
-    
-    csv_trajectory_.header.stamp = this->now();
-    csv_trajectory_.header.frame_id = "map";
-
-    csv_trajectory_.points.clear();
-    
-    while (std::getline(file, line)) {
-      std::stringstream ss(line);
-      std::string token;
-      std::vector<double> values;
-      
-      while (std::getline(ss, token, ',')) {
-        values.push_back(std::stod(token));
-      }
-      
-      if (values.size() != 8) {
-        RCLCPP_WARN(get_logger(), "Invalid CSV line format, expected 8 values");
-        continue;
-      }
-      
-      TrajectoryPoint point;
-      point.pose.position.x = values[0];
-      point.pose.position.y = values[1];
-      point.pose.position.z = z_;
-
-      point.pose.orientation.x = values[3];
-      point.pose.orientation.y = values[4];
-      point.pose.orientation.z = values[5];
-      point.pose.orientation.w = values[6];
-      
-      point.longitudinal_velocity_mps = values[7];
-      
-      point.lateral_velocity_mps = 0.0;
-      point.acceleration_mps2 = 0.0;
-      point.heading_rate_rps = 0.0;
-      
-      csv_trajectory_.points.push_back(point);
-    }
-    
-    return !csv_trajectory_.points.empty();
-  }
-  
-  void publish_trajectory()
-  {
-    if (csv_trajectory_.points.empty()) {
-      RCLCPP_WARN(get_logger(), "No trajectory points to publish");
+    if (!is_map_ready_ || !lanelet_map_ptr_ || !routing_graph_ptr_) {
       return;
     }
-    
-    csv_trajectory_.header.stamp = this->now();
-    pub_->publish(csv_trajectory_);
-    RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(), 60000 /*ms*/, "Published trajectory with %zu points", csv_trajectory_.points.size());
-  }
 
-  rcl_interfaces::msg::SetParametersResult on_parameter_event(
-    const std::vector<rclcpp::Parameter> & parameters)
-  {
-    rcl_interfaces::msg::SetParametersResult result;
-    result.successful = true;
-    result.reason = "";
+    double x = msg->pose.pose.position.x;
+    double y = msg->pose.pose.position.y;
+    lanelet::BasicPoint2d search_point(x, y);
 
-    for (const auto & param : parameters) {
-      if (param.get_name() == "csv_path") {
-        if (param.get_type() == rclcpp::ParameterType::PARAMETER_STRING) {
-          std::string new_csv_path = param.as_string();
-          // new_csv_pathがFileSystemのパスであることを確認
-          if (!std::filesystem::exists(new_csv_path)) {
-            RCLCPP_ERROR(get_logger(), "File does not exist: '%s'", new_csv_path.c_str());
-            result.successful = false;
-            result.reason = "File does not exist.";
-            continue;
-          }
+    auto nearest_lanelets = lanelet_map_ptr_->laneletLayer.nearest(search_point, 1);
+    if (nearest_lanelets.empty()) return;
 
-          if (new_csv_path != current_csv_path_) {
-            RCLCPP_INFO(get_logger(), "csv_path parameter changed from '%s' to '%s'", 
-                        current_csv_path_.c_str(), new_csv_path.c_str());
-            
-            // 新しいCSVファイルの読み込みを試みる
-            if (loadCSVTrajectory(new_csv_path)) {
-              current_csv_path_ = new_csv_path;
-              RCLCPP_INFO(get_logger(), "Successfully loaded new trajectory from CSV: %s with %zu points", 
-                          current_csv_path_.c_str(), csv_trajectory_.points.size());
-            } else {
-              RCLCPP_ERROR(get_logger(), "Failed to load new CSV file: %s. Keeping old trajectory.", new_csv_path.c_str());
-              result.successful = false;
-              result.reason = "Failed to load new CSV file.";
-            }
-          }
-        } else {
-          RCLCPP_WARN(get_logger(), "Parameter 'csv_path' received with wrong type. Expected string.");
-          result.successful = false;
-          result.reason = "Invalid type for csv_path parameter.";
+    lanelet::ConstLanelet current_lanelet = nearest_lanelets.front();
+
+    // 距離計算用のラムダ関数
+    auto calc_lane_length = [](const lanelet::ConstLanelet& lane) {
+      double len = 0.0;
+      auto cl = lane.centerline2d();
+      for (size_t i = 1; i < cl.size(); ++i) {
+        len += std::hypot(cl[i].x() - cl[i-1].x(), cl[i].y() - cl[i-1].y());
+      }
+      return len;
+    };
+
+    std::deque<lanelet::ConstLanelet> backward_lanelets;
+    double backward_dist = 0.0;
+    const double target_half_length = 75.0;
+
+    lanelet::ConstLanelet prev_lane = current_lanelet;
+    while (backward_dist < target_half_length) {
+      auto previous = routing_graph_ptr_->previous(prev_lane);
+      if (previous.empty()) break;
+      prev_lane = previous.front();
+      backward_lanelets.push_front(prev_lane);
+      backward_dist += calc_lane_length(prev_lane);
+    }
+
+    std::vector<lanelet::ConstLanelet> forward_lanelets;
+    double forward_dist = 0.0;
+    lanelet::ConstLanelet next_lane = current_lanelet;
+    while (forward_dist < target_half_length) {
+      auto following = routing_graph_ptr_->following(next_lane);
+      if (following.empty()) break;
+      next_lane = following.front();
+      forward_lanelets.push_back(next_lane);
+      forward_dist += calc_lane_length(next_lane);
+    }
+
+    std::vector<lanelet::ConstLanelet> all_ordered_lanelets;
+    all_ordered_lanelets.insert(all_ordered_lanelets.end(), backward_lanelets.begin(), backward_lanelets.end());
+    all_ordered_lanelets.push_back(current_lanelet);
+    all_ordered_lanelets.insert(all_ordered_lanelets.end(), forward_lanelets.begin(), forward_lanelets.end());
+
+    std::vector<lanelet::BasicPoint2d> combined_centerline;
+    double total_length = 0.0;
+
+    for (const auto & lane : all_ordered_lanelets) {
+      auto centerline = lane.centerline2d();
+      for (size_t i = 0; i < centerline.size(); ++i) {
+        if (!combined_centerline.empty() &&
+            std::hypot(combined_centerline.back().x() - centerline[i].x(),
+                       combined_centerline.back().y() - centerline[i].y()) < 0.1) {
+          continue;
         }
-      } else if (param.get_name() == "z") {
-        if (param.get_type() == rclcpp::ParameterType::PARAMETER_DOUBLE || param.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER) {
-          z_ = static_cast<float>(param.as_double());
-          RCLCPP_INFO(get_logger(), "z parameter changed to %f", z_);
-        } else {
-          RCLCPP_WARN(get_logger(), "Parameter 'z' received with wrong type. Expected float/double.");
-          result.successful = false;
-          result.reason = "Invalid type for z parameter.";
+
+        if (!combined_centerline.empty()) {
+          auto p_prev = combined_centerline.back();
+          total_length += std::hypot(centerline[i].x() - p_prev.x(), centerline[i].y() - p_prev.y());
         }
+
+        combined_centerline.push_back(centerline[i]);
       }
     }
-    return result;
+
+    if (combined_centerline.size() < 2) return;
+
+    autoware_auto_planning_msgs::msg::Trajectory trajectory_msg;
+    trajectory_msg.header.stamp = this->now();
+    trajectory_msg.header.frame_id = "map";
+
+    for (size_t i = 0; i < combined_centerline.size(); ++i) {
+      autoware_auto_planning_msgs::msg::TrajectoryPoint point;
+      point.pose.position.x = combined_centerline[i].x();
+      point.pose.position.y = combined_centerline[i].y();
+      point.longitudinal_velocity_mps = 2.0f;
+
+      double yaw = 0.0;
+      if (i + 1 < combined_centerline.size()) {
+        double dx = combined_centerline[i + 1].x() - combined_centerline[i].x();
+        double dy = combined_centerline[i + 1].y() - combined_centerline[i].y();
+        yaw = std::atan2(dy, dx);
+      } else if (i > 0) {
+        double dx = combined_centerline[i].x() - combined_centerline[i - 1].x();
+        double dy = combined_centerline[i].y() - combined_centerline[i - 1].y();
+        yaw = std::atan2(dy, dx);
+      }
+
+      point.pose.orientation.w = std::cos(yaw / 2.0);
+      point.pose.orientation.z = std::sin(yaw / 2.0);
+      point.pose.orientation.x = 0.0;
+      point.pose.orientation.y = 0.0;
+
+      trajectory_msg.points.push_back(point);
+    }
+
+    pub_trajectory_->publish(trajectory_msg);
+
+    RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 3000,
+                         "[Publish] Symmetric Trajectory created! Total Length: %.1f m, Points: %zu",
+                         total_length, trajectory_msg.points.size());
   }
-  
-  rclcpp::Publisher<Trajectory>::SharedPtr pub_;
-  rclcpp::TimerBase::SharedPtr timer_;
-  Trajectory csv_trajectory_;
-  float z_;
-  std::string current_csv_path_;
-  OnSetParametersCallbackHandle::SharedPtr set_parameter_callback_handle_;
+
+  void onVectorMap(const autoware_auto_mapping_msgs::msg::HADMapBin::SharedPtr msg)
+  {
+    lanelet_map_ptr_ = std::make_shared<lanelet::LaneletMap>();
+    lanelet::utils::conversion::fromBinMsg(*msg, lanelet_map_ptr_);
+
+    lanelet::traffic_rules::TrafficRulesPtr traffic_rules =
+      lanelet::traffic_rules::TrafficRulesFactory::create(
+        lanelet::Locations::Germany, lanelet::Participants::Vehicle);
+    
+    routing_graph_ptr_ = lanelet::routing::RoutingGraph::build(*lanelet_map_ptr_, *traffic_rules);
+
+    is_map_ready_ = true; 
+    RCLCPP_INFO(this->get_logger(), "LaneletMap & RoutingGraph are successfully loaded!");
+  }
+
+  rclcpp::Publisher<autoware_auto_planning_msgs::msg::Trajectory>::SharedPtr pub_trajectory_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sub_kinematic_state_;
+  rclcpp::Subscription<autoware_auto_mapping_msgs::msg::HADMapBin>::SharedPtr sub_vector_map_;
+
+  lanelet::LaneletMapPtr lanelet_map_ptr_;
+  lanelet::routing::RoutingGraphPtr routing_graph_ptr_;
+  bool is_map_ready_ = false;
 };
 
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
-  auto node = std::make_shared<CSVToTrajectory>();
+  auto node = std::make_shared<DynamicTrajectoryGenerator>();
   rclcpp::spin(node);
   rclcpp::shutdown();
   return 0;

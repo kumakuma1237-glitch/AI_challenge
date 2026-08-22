@@ -1,0 +1,66 @@
+{
+    "\"/initial_pose_relay\"": [
+        10.981262867362604,
+        5.945763139824197
+    ],
+    "\"/localization/ekf_localizer\"": [
+        1.2310344285833077,
+        2.963197916589909
+    ],
+    "\"/localization/imu_gnss_poser\"": [
+        0.0,
+        2.4596479438360683
+    ],
+    "\"/mpc_controller\"": [
+        12.375708945757854,
+        1.0070999455076814
+    ],
+    "\"/awsim_d1\"": [
+        11.98352098620919,
+        8.23110532386086
+    ],
+    "\"/localization/twist2accel\"": [
+        2.4729629671540785,
+        3.4473805826993713
+    ],
+    "\"/planning/scenario_planning/simple_trajectory_generator\"": [
+        7.745712201086122,
+        9.703020628833624
+    ],
+    "\"/sensing/vehicle_velocity_converter_node\"": [
+        2.4729629671540785,
+        0.0
+    ],
+    "\"/localization/gyro_odometer\"": [
+        0.4030820695361273,
+        7.456413058085719
+    ],
+    "\"/sensing/imu/imu_corrector\"": [
+        2.4729629671540785,
+        0.987732638863303
+    ],
+    "\"/autostart_orchestrator\"": [
+        12.974884995068313,
+        8.23110532386086
+    ],
+    "\"/sensing/gnss/racing_kart_gnss_poser\"": [
+        2.4729629671540785,
+        1.9560979710822275
+    ],
+    "\"/v2x_marker_publisher\"": [
+        12.974884995068313,
+        10.961895560718226
+    ],
+    "\"/map/lanelet2_map_loader\"": [
+        3.8565149355618664,
+        12.82115699857856
+    ],
+    "\"/map/lanelet2_map_visualization\"": [
+        6.983124501963719,
+        12.70495315871229
+    ],
+    "\"/map/vector_map_tf_generator\"": [
+        6.133383922941612,
+        15.51321262214717
+    ]
+}

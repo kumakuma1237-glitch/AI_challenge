@@ -7,6 +7,14 @@ endif()
 
 # find dependencies
 find_package(ament_cmake_auto REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(autoware_auto_mapping_msgs REQUIRED)
+
+find_package(lanelet2_core REQUIRED)
+find_package(lanelet2_extension REQUIRED)
+
+find_package(lanelet2_routing REQUIRED)
+find_package(lanelet2_traffic_rules REQUIRED)
 
 ament_auto_find_build_dependencies()
 

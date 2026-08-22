@@ -20,14 +20,14 @@ obstacles:
   radius: 1.25
 
 reference_path:
-  update_by_topic: false # When true, 'circle' must be false
+  update_by_topic: true # When true, 'circle' must be false
   # path from pkg share dir
   # csv_path: ""
   csv_path: "env/final_ver3/traj_mincurv.csv"
   resolution: 0.6
   smoothing_distance: 2
   max_width: 6.0
-  circular: true
+  circular: false
   use_path_constraints_topic: false
   use_border_cells_topic: false
   # use_path_constraints_topic: true
@@ -93,7 +93,7 @@ mpc:
   ## --------- 中速 -------------- ##
   ## Lap1: 67s, Lap2: 64s
 
-  v_max: 20.0
+  v_max: 10.0
   ay_max: 6.5
   Q: [3000000.0, 90000000.0, 100000.0] # 低速だとインを攻めがちなので、あえて外に膨らむパラメータ
   QN: [1000000.0, 1000.0, 10000.0]

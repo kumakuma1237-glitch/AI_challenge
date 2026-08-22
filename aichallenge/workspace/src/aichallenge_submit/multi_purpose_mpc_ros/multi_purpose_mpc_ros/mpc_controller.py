@@ -217,6 +217,12 @@ class MPCController(Node):
         if not reference_path.compute_speed_profile(speed_profile_constraints):
             return None
 
+        if not reference_path.compute_speed_profile(speed_profile_constraints):
+            return None
+
+        # ▼ この行を追加（境界幅制約を計算して初期化する）
+        reference_path.update_simple_path_constraints(self._mpc_cfg.N, self._car.safety_margin)
+
         return reference_path
 
     def _setup_parameters_callback(self) -> None:
@@ -881,7 +887,7 @@ class MPCController(Node):
         self._wait_until_clock_received()
         self._wait_until_odom_received()
         self._wait_until_trajectory_received()
-        self._wait_until_path_constraints_received()
+        #self._wait_until_path_constraints_received()
 
         # initialize car states
         pose = odom_to_pose_2d(self._odom) # type: ignore
