@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Tuple, Optional
 import numpy as np
 import osqp
 from scipy import sparse
@@ -56,6 +56,8 @@ class MPC:
         self.last_solved_wp_id = 0
         self.current_control = np.zeros((self.nu*self.N))
         self.optimizer = osqp.OSQP()
+        self.last_solution_valid = False
+        self.last_failure_reason = "not solved yet"
 
         if not self.use_obstacle_avoidance:
             self.model.reference_path.update_simple_path_constraints(
@@ -80,7 +82,7 @@ class MPC:
     def update_QN(self, QN: np.ndarray):
         self.QN = QN
 
-    def _init_problem(self, N, safety_margin):
+    def _init_problem(self, N, safety_margin, solve_wp_id):
         """
         Initialize optimization problem for current time step with steering rate constraints.
         """
@@ -111,14 +113,21 @@ class MPC:
         # Get curvature predictions
         kappa_pred = np.tan(np.append(np.array(self.current_control[3::self.nu]), self.current_control[-1])) / self.model.length
 
-        # Consider control delay
-        self.model.wp_id += self.wp_id_offset
+        # Consider control delay WITHOUT mutating model.wp_id.
+        #
+        # The previous implementation incremented self.model.wp_id here.
+        # _init_problem() can be called multiple times in one control cycle
+        # while relaxing constraints, so the reference point could jump
+        # forward by wp_id_offset on every retry. Keep the measured nearest
+        # waypoint untouched and use a local solve start index instead.
+        # solve_wp_id already includes wp_id_offset and is clamped by
+        # get_control() for non-circular paths.
 
         # Iterate over horizon
         for n in range(N):
             # Get waypoint information
-            current_waypoint = self.model.reference_path.get_waypoint(self.model.wp_id + n)
-            next_waypoint = self.model.reference_path.get_waypoint(self.model.wp_id + n + 1)
+            current_waypoint = self.model.reference_path.get_waypoint(solve_wp_id + n)
+            next_waypoint = self.model.reference_path.get_waypoint(solve_wp_id + n + 1)
             delta_s = next_waypoint - current_waypoint
             kappa_ref = current_waypoint.kappa
 
@@ -145,16 +154,20 @@ class MPC:
         # Update path constraints
         if self.use_obstacle_avoidance and not self.use_path_constraints_topic:
             ub, lb, _ = self.model.reference_path.update_path_constraints(
-                self.model.wp_id + 1,
+                solve_wp_id + 1,
                 [self.model.temporal_state.x, self.model.temporal_state.y, self.model.temporal_state.psi],
                 N, self.model.length, self.model.width, safety_margin)
         else:
             # ▼ もし path_constraints が None なら即座に生成するガードを追加
             if self.model.reference_path.path_constraints is None:
                 self.model.reference_path.update_simple_path_constraints(N, safety_margin)
-            ref_wp_id = (self.model.wp_id + 1) % len(self.model.reference_path.path_constraints[0])
-            ub = self.model.reference_path.path_constraints[0][ref_wp_id]
-            lb = self.model.reference_path.path_constraints[1][ref_wp_id]
+            ref_wp_id = (solve_wp_id + 1) % len(self.model.reference_path.path_constraints[0])
+
+            # Copy the bounds before relaxing them. Indexing a NumPy array
+            # returns a view; modifying that view would permanently corrupt
+            # reference_path.path_constraints across future MPC cycles.
+            ub = self.model.reference_path.path_constraints[0][ref_wp_id].copy()
+            lb = self.model.reference_path.path_constraints[1][ref_wp_id].copy()
             self.model.reference_path.border_cells.current_wp_id = ref_wp_id
 
             # Update safety margin if provided as argument and different from current value
@@ -232,86 +245,200 @@ class MPC:
         self.optimizer = osqp.OSQP()
         self.optimizer.setup(P=P, q=q, A=A_full, l=l, u=u, verbose=False)
 
-    def get_control(self) -> Tuple[np.ndarray, float]:
+    @staticmethod
+    def _solution_is_valid(dec, expected_min_size: int) -> bool:
+        """Return True only for a finite OSQP solved solution."""
+        if dec is None or getattr(dec, "x", None) is None:
+            return False
+
+        info = getattr(dec, "info", None)
+        status = str(getattr(info, "status", "")).lower()
+
+        # Accept OSQP's normal solved states, including "solved inaccurate".
+        if not status.startswith("solved"):
+            return False
+
+        x = np.asarray(dec.x)
+        if x.size < expected_min_size:
+            return False
+
+        return bool(np.all(np.isfinite(x)))
+
+    def _fallback_control(self) -> Tuple[np.ndarray, float]:
+        """Return a bounded command when one MPC cycle cannot be solved.
+
+        Keeping a finite nominal command is important for the external stuck
+        recovery controller: the MPC node must not disappear or stop
+        publishing just because one optimization cycle is infeasible.
         """
-        Get control signal given the current position of the car.
+        try:
+            v_ref = float(self.model.current_waypoint.v_ref)
+        except (TypeError, ValueError, AttributeError):
+            v_ref = 1.0
+
+        v_ref = float(np.clip(
+            v_ref,
+            self.input_constraints['umin'][0],
+            self.input_constraints['umax'][0]))
+
+        # Prefer the previous solved speed if one exists; otherwise use the
+        # current reference speed. Keep it deliberately slow. A 1.0 m/s cap
+        # preserves a forward intention for stuck recovery without a large
+        # command jump after an infeasible MPC cycle.
+        previous_v = 0.0
+        if self.current_control.size >= 1 and np.isfinite(self.current_control[0]):
+            previous_v = float(self.current_control[0])
+
+        fallback_source_v = previous_v if previous_v > 0.1 else v_ref
+        fallback_v = float(np.clip(
+            fallback_source_v,
+            self.input_constraints['umin'][0],
+            min(1.0, self.input_constraints['umax'][0])))
+
+        fallback_delta = float(np.clip(
+            self.previous_steering,
+            -np.arctan(self.input_constraints['umax'][1] * self.model.length),
+            np.arctan(self.input_constraints['umax'][1] * self.model.length)))
+
+        u = np.array([fallback_v, fallback_delta], dtype=float)
+        return u, abs(fallback_delta)
+
+    def reset_after_external_motion(self) -> None:
+        """Discard stale MPC warm-start state after external reverse motion."""
+        self.current_prediction = None
+        self.infeasibility_counter = 0
+        self.current_control = np.zeros((self.nu * self.N))
+        self.previous_steering = 0.0
+        self.optimizer = osqp.OSQP()
+        self.last_solution_valid = False
+        self.last_failure_reason = "reset after external motion"
+
+    def get_control(self) -> Tuple[np.ndarray, float]:
+        """Get the control signal for the current vehicle pose.
+
+        Robustness changes compared with the original implementation:
+        - zero steering is treated as a valid solution;
+        - OSQP status/finite values determine success;
+        - reference waypoint is never mutated by retry attempts;
+        - safety-margin relaxation cannot mutate stored path constraints;
+        - failures return a finite fallback instead of killing publishing.
         """
         nx = self.nx
         nu = self.nu
 
         self.model.get_current_waypoint()
+        base_wp_id = self.model.wp_id
 
-        N = min(self.N, self.model.reference_path.n_waypoints - self.model.wp_id) \
-            if not self.model.reference_path.circular else self.N
+        if self.model.reference_path.circular:
+            solve_wp_id = base_wp_id + self.wp_id_offset
+            N = self.N
+        else:
+            # Keep enough room for current_waypoint + next_waypoint.
+            solve_wp_id = min(
+                base_wp_id + self.wp_id_offset,
+                self.model.reference_path.n_waypoints - 2)
+            N = min(
+                self.N,
+                self.model.reference_path.n_waypoints - solve_wp_id - 1)
+
+        # The problem formulation needs at least two horizon samples because
+        # it creates N-1 steering-rate constraints and uses a next waypoint.
+        if N < 2:
+            self.infeasibility_counter += 1
+            self.last_solution_valid = False
+            self.last_failure_reason = f"horizon too short: N={N}"
+            return self._fallback_control()
 
         self.model.spatial_state = self.model.t2s(
             reference_state=self.model.temporal_state,
             reference_waypoint=self.model.current_waypoint)
 
-        self._init_problem(N, self.model.safety_margin)
+        # Retry only when OSQP actually reports an unsolved/invalid problem.
+        # The old code retried whenever any predicted steering value was zero,
+        # which is perfectly normal on a straight and caused up to six solves
+        # per control cycle.
+        safety_margins = [
+            self.model.safety_margin,
+            self.model.safety_margin * 0.8,
+            self.model.safety_margin * 0.6,
+            self.model.safety_margin * 0.4,
+            self.model.safety_margin * 0.2,
+            0.0,
+        ]
 
-        try:
-            dec = self.optimizer.solve()
-            control_signals = np.array(dec.x[-N*nu:])
-            use_control_signals = control_signals[1::2]
+        dec = None
+        solved_margin: Optional[float] = None
+        last_error = "OSQP did not return a solved status"
 
-            if not np.all(use_control_signals):
-                for i in range(1, 6):
-                    relaxed_safety_margin = self.model.safety_margin * ((5-i) / 5.0)
-                    self._init_problem(N, relaxed_safety_margin)
-                    dec = self.optimizer.solve()
-                    control_signals = np.array(dec.x[-N*nu:])
-                    use_control_signals = control_signals[1::2]
+        expected_decision_size = (N + 1) * nx + N * nu
 
-                    if self.infeasibility_counter == 0 and np.all(use_control_signals):
-                        if self.last_solved_wp_id != self.model.wp_id:
-                            print(f"Relaxed safety margin by {relaxed_safety_margin} ({5-i}/5) to solve the problem")
-                        break
+        for margin in safety_margins:
+            try:
+                self._init_problem(N, margin, solve_wp_id)
+                candidate = self.optimizer.solve()
+            except (TypeError, ValueError, RuntimeError, IndexError, FloatingPointError) as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                continue
 
-            # ステア角の計算と保存
-            control_signals[1::2] = np.arctan(control_signals[1::2] * self.model.length)
-            v = control_signals[0]
-            delta = control_signals[1]
+            if self._solution_is_valid(candidate, expected_decision_size):
+                dec = candidate
+                solved_margin = margin
+                break
 
-            # ステアレートの制限を適用
-            max_delta_change = self.max_steering_rate * self.model.Ts
-            delta = np.clip(
-                delta,
-                self.previous_steering - max_delta_change,
-                self.previous_steering + max_delta_change
-            )
-            self.previous_steering = delta
+            status = str(getattr(getattr(candidate, "info", None), "status", "unknown"))
+            last_error = f"OSQP status={status}"
 
-            # 予測の更新
-            self.current_control = control_signals
-            x = np.reshape(dec.x[:(N+1)*nx], (N+1, nx))
-            self.current_prediction = self.update_prediction(x, N)
-
-            u = np.array([v, delta])
-            max_delta = np.max(np.abs(control_signals[1:len(control_signals)//3*2:2]))
-
-            if self.infeasibility_counter > (N - 1):
-                print(f'Problem solved after {self.infeasibility_counter} infeasible iterations')
-            self.infeasibility_counter = 0
-            self.last_solved_wp_id = self.model.wp_id
-
-        except TypeError or ValueError:
-            id = nu * (self.infeasibility_counter + 1)
-            if id + 2 < len(self.current_control):
-                u = np.array(self.current_control[id:id+2])
-                max_delta = np.abs(u[1])
-            else:
-                u = np.array([0.0, 0.0])
-                max_delta = 0.0
-
+        if dec is None:
             self.infeasibility_counter += 1
+            self.last_solution_valid = False
+            self.last_failure_reason = last_error
+            return self._fallback_control()
 
-        if self.infeasibility_counter > (N - 1) and self.infeasibility_counter % 100 == 0:
-            print('No control signal computed!')
+        control_signals = np.asarray(dec.x[-N * nu:], dtype=float).copy()
+
+        # OSQP optimizes curvature-like steering input; convert to tire angle.
+        control_signals[1::2] = np.arctan(
+            control_signals[1::2] * self.model.length)
+
+        v = float(control_signals[0])
+        delta = float(control_signals[1])
+
+        # Apply steering-rate limit to the command actually sent this cycle.
+        max_delta_change = self.max_steering_rate * self.model.Ts
+        delta = float(np.clip(
+            delta,
+            self.previous_steering - max_delta_change,
+            self.previous_steering + max_delta_change))
+        self.previous_steering = delta
+
+        self.current_control = control_signals
+
+        x = np.reshape(dec.x[:(N + 1) * nx], (N + 1, nx))
+        prediction_wp_id = solve_wp_id
+        self.current_prediction = self.update_prediction(
+            x, N, start_wp_id=prediction_wp_id)
+
+        u = np.array([v, delta], dtype=float)
+
+        prediction_deltas = control_signals[1:max(2, len(control_signals) // 3 * 2):2]
+        if prediction_deltas.size > 0:
+            max_delta = float(np.max(np.abs(prediction_deltas)))
+        else:
+            max_delta = abs(delta)
+
+        if self.infeasibility_counter > 0:
+            print(
+                f"Problem solved after {self.infeasibility_counter} failed iterations; "
+                f"safety_margin={solved_margin:.3f}")
+
+        self.infeasibility_counter = 0
+        self.last_solved_wp_id = base_wp_id
+        self.last_solution_valid = True
+        self.last_failure_reason = ""
 
         return u, max_delta
 
-    def update_prediction(self, spatial_state_prediction, N):
+    def update_prediction(self, spatial_state_prediction, N, start_wp_id=None):
         """
         Transform the predicted states to predicted x and y coordinates.
         Mainly for visualization purposes.
@@ -322,11 +449,14 @@ class MPC:
         # Containers for x and y coordinates of predicted states
         x_pred, y_pred = [], []
 
+        if start_wp_id is None:
+            start_wp_id = self.model.wp_id
+
         # Iterate over prediction horizon
         for n in range(2, N):
             # Get associated waypoint
             associated_waypoint = self.model.reference_path.\
-                get_waypoint(self.model.wp_id+n)
+                get_waypoint(start_wp_id + n)
             # Transform predicted spatial state to temporal state
             predicted_temporal_state = self.model.s2t(associated_waypoint,
                                             spatial_state_prediction[n, :])

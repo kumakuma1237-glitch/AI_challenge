@@ -2,6 +2,10 @@
 <launch>
   <arg name="use_sim_time" default="true"/>
   <arg name="use_obstacle_avoidance" default="false"/>
+
+  <!-- MPCの制御指令出力先。通常はcontrol_cmd、recovery利用時はnominal_control_cmdへ切り替える -->
+  <arg name="output_control_cmd" default="/control/command/control_cmd"/>
+
   <!-- Track selection: citycircuit uses config.yaml/ref_vel.yaml; other tracks use config_<track>.yaml/ref_vel_<track>.yaml -->
   <arg name="track" default="citycircuit"/>
   <arg name="config_file" default="$(eval &quot;'config.yaml' if '$(var track)' == 'citycircuit' else 'config_' + '$(var track)' + '.yaml'&quot;)"/>
@@ -15,5 +19,8 @@
     <param name="use_boost_acceleration" value="false"/>
     <param name="use_obstacle_avoidance" value="$(var use_obstacle_avoidance)"/>
     <param name="use_stats" value="false"/>
+
+    <!-- MPCがpublishする最終制御指令を指定したtopicへremap -->
+    <remap from="/control/command/control_cmd" to="$(var output_control_cmd)"/>
   </node>
 </launch>
