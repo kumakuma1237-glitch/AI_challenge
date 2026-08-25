@@ -5,13 +5,15 @@
   <arg name="simulation" description="used for sensor kit param"/>
   <arg name="use_sim_time"/>
   <arg name="map_path" default="$(find-pkg-share aichallenge_submit_launch)/map"/>
-  <arg name="vehicle_model" default="racing_kart"  description="vehicle model name"/>
+  <arg name="vehicle_model" default="racing_kart" description="vehicle model name"/>
   <arg name="sensor_model" default="racing_kart_sensor_kit" description="sensor model name"/>
+
   <!-- Optional parameters -->
   <!-- Track selection: kashiwanoha assets live in a <track>/ subdir; citycircuit uses the package default paths.
        Switch tracks by editing this default (and match it with the simulator's venue arg); pass track:= to override. -->
   <arg name="track" default="citycircuit" description="track preset: citycircuit, kashiwanoha"/>
   <arg name="track_subdir" default="$(eval &quot;'' if '$(var track)' == 'citycircuit' else '$(var track)/'&quot;)"/>
+
   <!-- Map -->
   <arg name="lanelet2_map_file" default="$(var track_subdir)lanelet2_map.osm" description="lanelet2 map file name"/>
   <arg name="pointcloud_map_file" default="pointcloud_map.pcd" description="pointcloud map file name"/>
@@ -43,12 +45,14 @@
   <!-- Sensing -->
   <group>
     <push-ros-namespace namespace="sensing"/>
-    <!-- Vehicle Velocity Converter  -->
+
+    <!-- Vehicle Velocity Converter -->
     <include file="$(find-pkg-share vehicle_velocity_converter)/launch/vehicle_velocity_converter.launch.xml">
       <arg name="input_vehicle_velocity_topic" value="/vehicle/status/velocity_status"/>
       <arg name="output_twist_with_covariance" value="/sensing/vehicle_velocity_converter/twist_with_covariance"/>
       <arg name="config_file" value="$(find-pkg-share aichallenge_submit_launch)/config/vehicle_velocity_converter.param.yaml"/>
     </include>
+
     <group>
       <push-ros-namespace namespace="imu"/>
       <arg name="imu_corrector_param_file" default="$(find-pkg-share imu_corrector)/config/imu_corrector.param.yaml"/>
@@ -58,6 +62,7 @@
         <arg name="param_file" value="$(var imu_corrector_param_file)"/>
       </include>
     </group>
+
     <group>
       <push-ros-namespace namespace="gnss"/>
       <include file="$(find-pkg-share racing_kart_gnss_poser)/launch/gnss_poser.launch.xml">
@@ -69,10 +74,11 @@
     </group>
   </group>
 
-    <!-- Localization -->
+  <!-- Localization -->
   <let name="pose_additional_delay_var" value="0.0" />
   <group>
     <push-ros-namespace namespace="localization"/>
+
     <include file="$(find-pkg-share gyro_odometer)/launch/gyro_odometer.launch.xml">
       <arg name="input_vehicle_twist_with_covariance_topic" value="/sensing/vehicle_velocity_converter/twist_with_covariance"/>
       <arg name="input_imu_topic" value="/sensing/imu/imu_data"/>
@@ -129,14 +135,23 @@
 
       <!-- Customizable -->
       <node pkg="simple_trajectory_generator" exec="simple_trajectory_generator_node" name="simple_trajectory_generator" output="screen">
-            <param name="csv_path" value="$(find-pkg-share simple_trajectory_generator)/data/$(var track_subdir)raceline_awsim_30km_from_garage.csv"/>
-            <param name="z" value="6.5"/>
+        <param name="csv_path" value="$(find-pkg-share simple_trajectory_generator)/data/$(var track_subdir)raceline_awsim_30km_from_garage.csv"/>
+        <param name="z" value="6.5"/>
       </node>
-      
+
     </group>
   </group>
 
-  <!-- Control -->
+  <!-- ========================================================== -->
+  <!-- Control                                                    -->
+  <!-- ========================================================== -->
+
+  <!-- Pure Pursuit -->
+  <!--
+    現在のデフォルトはMPCなので、ここは元のままにしている。
+    Pure Pursuitに切り替えた場合は、このlaunchにも
+    stuck_recovery_controllerを接続する必要がある。
+  -->
   <group if="$(eval &quot;'$(var control_method)' == 'pure_pursuit'&quot;)">
     <include file="$(find-pkg-share aichallenge_submit_launch)/launch/control/pure_pursuit.launch.xml">
       <arg name="simulation" value="$(var simulation)"/>
@@ -144,29 +159,69 @@
     </include>
   </group>
 
+  <!-- ========================================================== -->
+  <!-- MPC                                                         -->
+  <!-- ★今回の主な変更箇所                                         -->
+  <!-- ========================================================== -->
   <group if="$(eval &quot;'$(var control_method)' == 'mpc'&quot;)">
+
+    <!--
+      MPC本体を起動
+    -->
     <include file="$(find-pkg-share aichallenge_submit_launch)/launch/control/mpc.launch.xml">
       <arg name="use_sim_time" value="$(var use_sim_time)"/>
       <arg name="track" value="$(var track)"/>
+
+      <!-- MPC -> stuck_recovery_controller -->
+      <arg name="output_control_cmd" value="/control/command/nominal_control_cmd"/>
     </include>
+
+    <!--
+      ★変更
+      mpc.launch.xml のremapによってMPC出力を
+      /control/command/nominal_control_cmd に送り、このノードを経由させる。
+      mpc_controller.py 本体の変更は不要。
+
+      通常走行:
+        /control/command/nominal_control_cmd
+                    ↓
+        stuck_recovery_controller
+                    ↓
+        /control/command/control_cmd
+
+      スタック検知:
+        stuck_recovery_controller が自動的に後退して復帰する。
+    -->
+    <node
+      pkg="stuck_recovery_controller"
+      exec="stuck_recovery_controller_node"
+      name="stuck_recovery_controller"
+      output="screen">
+      <param name="use_sim_time" value="$(var use_sim_time)"/>
+    </node>
+
   </group>
 
+  <!-- Tiny LiDAR Net -->
   <group if="$(eval &quot;'$(var control_method)' == 'tiny_lidar_net'&quot;)">
     <include file="$(find-pkg-share aichallenge_submit_launch)/launch/control/tiny_lidar_net.launch.xml">
       <arg name="use_sim_time" value="$(var use_sim_time)"/>
     </include>
   </group>
 
+  <!-- Pilot Net -->
   <group if="$(eval &quot;'$(var control_method)' == 'pilot_net'&quot;)">
     <include file="$(find-pkg-share aichallenge_submit_launch)/launch/control/pilot_net.launch.xml">
       <arg name="use_sim_time" value="$(var use_sim_time)"/>
     </include>
   </group>
 
+  <!-- Joycon -->
   <group if="$(eval &quot;'$(var control_method)' == 'joycon'&quot;)">
     <include file="$(find-pkg-share aichallenge_submit_launch)/launch/control/joycon.launch.xml"/>
   </group>
 
+  <!-- RL Train -->
   <group if="$(eval &quot;'$(var control_method)' == 'rl_train'&quot;)">
     <include file="$(find-pkg-share aichallenge_submit_launch)/launch/control/rl_train.launch.xml"/>
   </group>
@@ -191,7 +246,6 @@
         <remap from="input/lanelet2_map" to="vector_map" />
         <remap from="output/lanelet2_map_marker" to="vector_map_marker" />
         <param name="lanelet2_map_path" value="$(var map_path)/$(var lanelet2_map_file)" />
-        <param from="$(find-pkg-share aichallenge_submit_launch)/config/map/lanelet2_map_loader.param.yaml" />
         <extra_arg name="use_intra_process_comms" value="false" />
       </composable_node>
 
@@ -211,14 +265,17 @@
     <include file="$(find-pkg-share raw_vehicle_cmd_converter)/launch/raw_vehicle_converter.launch.xml">
       <arg name="converter_param_path" value="$(find-pkg-share aichallenge_submit_launch)/config/converter.param.yaml"/>
       <arg name="csv_path_accel_map" value="$(find-pkg-share aichallenge_submit_launch)/data/accel_map.csv"/>
-      <arg name="csv_path_brake_map" value="$(find-pkg-share aichallenge_submit_launch)/data/brake_map.csv"/>
-
+      <arg name="csv_path_brake_map" value="$(find-pkg-share aichallenge_submit_launch)/config/accel_map.csv"/>
       <arg name="max_throttle" value="1.0"/>
       <arg name="max_brake" value="1.0"/>
       <arg name="convert_accel_cmd" value="true"/>
       <arg name="convert_brake_cmd" value="true"/>
       <arg name="convert_steer_cmd" value="false"/>
 
+      <!--
+        MPC → stuck_recovery_controller → control_cmd
+        の最終出力をvehicle interfaceへ渡す。
+      -->
       <arg name="input_control_cmd" value="/control/command/control_cmd"/>
       <arg name="input_odometry" value="/localization/kinematic_state"/>
       <arg name="input_steering" value="/vehicle/status/steering_status"/>

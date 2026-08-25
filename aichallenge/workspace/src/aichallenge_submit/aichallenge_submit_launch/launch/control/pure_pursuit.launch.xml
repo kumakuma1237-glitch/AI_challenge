@@ -2,6 +2,8 @@
 <launch>
   <arg name="simulation" default="true"/>
   <arg name="use_sim_time" default="true"/>
+   <!-- stuck_recovery_controller を経由させるための出力先 -->
+  <arg name="output_control_cmd" default="/control/command/control_cmd"/> 
 
   <let name="steering_tire_angle_gain_var" value="1.50" if="$(var simulation)"/>
   <let name="steering_tire_angle_gain_var" value="1.639" unless="$(var simulation)"/>
